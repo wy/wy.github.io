@@ -1,5 +1,7 @@
 """One private message via Vercel. Keep this file private (relay access).
 Use 'receive' first, then 'send' on the other machine. One pair at a time.
+The receiver copies to the system clipboard without printing the text.
+On macOS, 'send --clipboard' accepts long or multiline text without terminal paste.
 Run 'check' to test authenticated relay access without entering a secret.
 Requires a PSK-capable Python 3.13+ with OpenSSL 3.5+ (3.15+ preferred).
 """
@@ -7,9 +9,12 @@ import base64
 import hashlib
 import http.client
 import json
+import os
 import re
+import shutil
 import secrets
 import ssl
+import subprocess
 import sys
 import time
 from getpass import getpass
@@ -93,6 +98,40 @@ def is_hybrid(flight):
     return False
 
 
+def clipboard_command():
+    if sys.platform == "darwin":
+        return ["/usr/bin/pbcopy"]
+    if sys.platform == "win32":
+        shell = os.path.join(os.environ["SystemRoot"], "System32", "WindowsPowerShell",
+                             "v1.0", "powershell.exe")
+        # The command is constant. All received data goes through stdin.
+        return [shell, "-NoProfile", "-NonInteractive", "-STA", "-Command",
+                "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Windows.Forms; "
+                "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); "
+                "$s=[Console]::In.ReadToEnd(); "
+                "if ($s.Length) { [Windows.Forms.Clipboard]::SetText($s) } "
+                "else { [Windows.Forms.Clipboard]::Clear() }"]
+    if os.getenv("WAYLAND_DISPLAY") and shutil.which("wl-copy"):
+        return ["wl-copy", "--type", "text/plain;charset=utf-8"]
+    if os.getenv("DISPLAY") and shutil.which("xclip"):
+        return ["xclip", "-selection", "clipboard", "-in"]
+    raise OSError("No desktop clipboard available. Linux needs wl-copy or xclip.")
+
+
+def copy_received(data):
+    data.decode("utf-8")  # Validate before changing the clipboard.
+    if b"\0" in data:
+        raise ValueError("Clipboard text cannot contain a null character.")
+    try:
+        result = subprocess.run(clipboard_command(), input=data, timeout=10,
+                                env={**os.environ, "LC_ALL": "en_US.UTF-8"},
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired):
+        raise OSError("Could not write to the clipboard.") from None
+    if result.returncode:
+        raise OSError("Clipboard write failed.")
+
+
 def exchange(key, message=None):
     server = message is None
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if server else ssl.PROTOCOL_TLS_CLIENT)
@@ -171,14 +210,24 @@ def exchange(key, message=None):
 
     if server:
         size = int.from_bytes(read_exactly(2), "big")
-        print(read_exactly(size).decode(), flush=True)
+        data = read_exactly(size)
+        try:
+            copy_received(data)
+        except (OSError, ValueError):
+            tls.write(b"NO")
+            put(4)
+            raise
+        print("Received and copied to clipboard.", flush=True)
         tls.write(b"OK")
         put(4)
     else:
         tls.write(len(message).to_bytes(2, "big") + message)
         put(3)
         take(4)
-        if read_exactly(2) != b"OK":
+        status = read_exactly(2)
+        if status == b"NO":
+            raise ValueError("The receiver could not copy the message.")
+        if status != b"OK":
             raise ValueError("Delivery unconfirmed.")
         print("Received by peer.")
 
@@ -196,16 +245,49 @@ def check():
     print("Relay write, read and delete requests succeeded.")
 
 
+def clipboard_message(secret):
+    if sys.platform != "darwin":
+        raise ValueError("Clipboard mode requires macOS.")
+    input("Copy the message now, then press Return here without pasting. ")
+    result = subprocess.run(["/usr/bin/pbpaste", "-Prefer", "txt"],
+                            env={"LC_ALL": "en_US.UTF-8"}, capture_output=True)
+    if result.returncode or not result.stdout:
+        raise ValueError("No clipboard text found.")
+    message = result.stdout
+    if len(message) > LIMIT:
+        raise ValueError(f"Clipboard has {len(message)} bytes. Maximum is {LIMIT}.")
+    text = message.decode("utf-8")
+    if secret.strip() in text:
+        raise ValueError("Clipboard contains your shared secret. Cancelled.")
+    if input(f"Send {len(message)} bytes ({len(text.splitlines())} lines)? [y/N] ").lower() != "y":
+        sys.exit("Cancelled. Nothing sent.")
+    return message
+
+
 if __name__ == "__main__":
-    if sys.argv[1:] not in (["send"], ["receive"], ["check"]):
-        sys.exit("Usage: python3 pqrelay.py receive | send | check")
+    if sys.argv[1:] not in (["send"], ["send", "--clipboard"], ["receive"], ["receive", "--clipboard"], ["check"]):
+        sys.exit("Usage: python3 pqrelay.py receive [--clipboard] | send [--clipboard] | check")
     if ssl.OPENSSL_VERSION_INFO < (3, 5) or not getattr(ssl, "HAS_PSK", False):
         sys.exit("Requires Python 3.13+ with PSK-enabled OpenSSL 3.5+.")
     try:
         if sys.argv[1] == "check":
             check()
             sys.exit(0)
-        key = shared_key(getpass("Shared passphrase or 64-digit hex key: "))
-        exchange(key, input("Message: ").encode() if sys.argv[1] == "send" else None)
+        if sys.argv[1] == "receive":
+            clipboard_command()  # Check desktop support before advertising availability.
+        secret = getpass("Shared passphrase or 64-digit hex key: ")
+        key = shared_key(secret)
+        message = None
+        if sys.argv[1] == "send":
+            if "--clipboard" in sys.argv:
+                message = clipboard_message(secret)
+            else:
+                if sys.platform == "darwin" and sys.stdin.isatty():
+                    print("For long or multiline text, use send --clipboard instead.")
+                message = input("Message: ").encode()
+        del secret
+        exchange(key, message)
+    except KeyboardInterrupt:
+        sys.exit("\nInterrupted.")
     except (OSError, ValueError, EOFError, http.client.HTTPException) as error:
         sys.exit(f"Transfer failed or unconfirmed: {error}")
